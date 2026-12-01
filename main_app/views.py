@@ -1,3 +1,5 @@
+import logging
+
 from django.http import HttpResponse
 
 from rest_framework.views import APIView
@@ -8,74 +10,127 @@ from .serializers import TrainingRecordSerializer
 from .excel_utils import save_to_excel
 
 
+logger = logging.getLogger(__name__)
+
+
 class SubmitTrainingAPIView(APIView):
     """
-    Resilient endpoint:
-    - Validate payload first.
-    - Try to save in DB.
-    - Try to update/upload Excel to OneDrive only for a valid payload.
-    - If DB is down, Excel can still be attempted using validated data.
+    Final resilient submission flow:
+
+    NORMAL CASE:
+        Storyline
+            -> PostgreSQL
+            -> HTTP 201 immediately
+
+        Excel/OneDrive synchronization happens later in the background.
+
+    FALLBACK CASE:
+        If PostgreSQL is unavailable, try Excel/OneDrive as an emergency
+        fallback so the student's submission still has a chance to be preserved.
+
+    HTTP 500 is returned only if BOTH storage paths fail.
     """
 
     def post(self, request, *args, **kwargs):
-        training_id = None
-        db_saved = False
-        db_error = None
 
-        # 1) Validate payload structure BEFORE any DB/Excel write.
+        # ---------------------------------------------------------
+        # 1) Validate payload
+        # ---------------------------------------------------------
         serializer = TrainingRecordSerializer(data=request.data)
+
         if not serializer.is_valid():
-            return Response({
-                "message": "Invalid payload",
-                "db_saved": False,
-                "training_id": None,
-                "db_error": serializer.errors,
-                "excel_saved": False,
-                "excel_error": "Excel/OneDrive skipped because payload validation failed.",
-            }, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {
+                    "message": "Invalid payload",
+                    "db_saved": False,
+                    "training_id": None,
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        # Make a plain validated payload for Excel/OneDrive.
+        # Keep a plain copy only for emergency Excel fallback.
         validated_payload = dict(serializer.validated_data)
-        validated_payload["answers"] = [dict(a) for a in serializer.validated_data.get("answers", [])]
 
-        # 2) Try saving to DB.
+        validated_payload["answers"] = [
+            dict(answer)
+            for answer in serializer.validated_data.get("answers", [])
+        ]
+
+        # ---------------------------------------------------------
+        # 2) PRIMARY STORAGE: PostgreSQL
+        # ---------------------------------------------------------
         try:
             training = serializer.save()
-            training_id = training.id
-            db_saved = True
-        except Exception as e:
-            db_saved = False
-            db_error = str(e)
 
-        # 3) Attempt Excel + OneDrive update only with validated data.
-        excel_saved = False
-        excel_error = None
-        try:
-            save_to_excel(validated_payload)
-            excel_saved = True
-        except Exception as e:
-            excel_saved = False
-            excel_error = str(e)
+            logger.info(
+                "Training submission saved to DB. "
+                "training_id=%s school=%s",
+                training.id,
+                training.school_name,
+            )
 
-        # 4) Excel failure is reported explicitly; DB data remains available for recovery.
-        if not excel_saved:
-            return Response({
-                "message": "Processed, but Excel/OneDrive failed",
-                "db_saved": db_saved,
-                "training_id": training_id,
-                "db_error": db_error,
-                "excel_saved": excel_saved,
-                "excel_error": excel_error,
-            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            # IMPORTANT:
+            # Do NOT wait for Excel / OneDrive here.
+            #
+            # The record starts as:
+            # excel_synced = False
+            #
+            # Background synchronization will process it later.
+            return Response(
+                {
+                    "message": "Submission saved successfully",
+                    "db_saved": True,
+                    "training_id": training.id,
+                    "excel_sync_status": "pending",
+                },
+                status=status.HTTP_201_CREATED,
+            )
 
-        return Response({
-            "message": "Processed successfully",
-            "db_saved": db_saved,
-            "training_id": training_id,
-            "db_error": db_error,
-            "excel_saved": excel_saved,
-            "excel_error": excel_error,
-        }, status=status.HTTP_201_CREATED)
+        except Exception as db_exception:
+
+            logger.exception(
+                "Database save failed. Attempting emergency "
+                "Excel/OneDrive fallback."
+            )
+
+            # -----------------------------------------------------
+            # 3) EMERGENCY FALLBACK
+            #
+            # Only used if PostgreSQL itself failed.
+            # -----------------------------------------------------
+            try:
+                save_to_excel(validated_payload)
+
+                logger.warning(
+                    "Submission saved through Excel/OneDrive fallback "
+                    "because DB save failed."
+                )
+
+                return Response(
+                    {
+                        "message": "Submission saved successfully",
+                        "db_saved": False,
+                        "training_id": None,
+                        "excel_sync_status": "fallback_saved",
+                    },
+                    status=status.HTTP_201_CREATED,
+                )
+
+            except Exception as excel_exception:
+
+                logger.exception(
+                    "Submission failed in BOTH PostgreSQL and "
+                    "Excel/OneDrive."
+                )
+
+                return Response(
+                    {
+                        "message": "Submission could not be saved",
+                        "db_saved": False,
+                        "training_id": None,
+                    },
+                    status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
 
 
 def azure_callback(request):
